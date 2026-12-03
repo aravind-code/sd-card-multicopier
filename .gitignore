@@ -1,0 +1,13 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# PyInstaller build output (upload apps to Releases instead)
+build/
+dist/
+*.spec
+
+# Backups and logs
+sd_v*_backup.py
+*.log
