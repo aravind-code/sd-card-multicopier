@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 r"""
-SD Card Multi-Copier v6.0 (Linux + Windows) - hardened build
-Flash one image to many SD cards in parallel and verify with SHA-256.
+SD Card Multi-Copier v6.2 (Linux + Windows) - hardened build
+Two modes ("Copy from"):
+  * Image file -> many SD cards in parallel, verified with SHA-256
+  * SD card    -> one or many SD cards (clone). The source card is read once into an
+                  image (whole card, or only up to the end of its last partition),
+                  then written to every target and verified. The source is never written.
 Linux also has a QEMU test-boot for Raspberry Pi images.
 
 LINUX
@@ -38,9 +42,10 @@ from PySide6.QtCore import QThread, Signal, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QFileDialog, QTableWidget, QTableWidgetItem,
-    QProgressBar, QCheckBox, QMessageBox, QHeaderView, QAbstractItemView)
+    QProgressBar, QCheckBox, QMessageBox, QHeaderView, QAbstractItemView,
+    QRadioButton, QButtonGroup, QComboBox)
 
-APP_VERSION = "6.1"
+APP_VERSION = "6.2"
 CHUNK = 4 * 1024 * 1024      # 4 MB per read/write
 SCAN_INTERVAL = 1.5          # seconds between hot-plug scans
 STALL_SECS = 20              # no progress for this long -> "Not responding"
@@ -871,6 +876,220 @@ class CopyJob(QThread):
                     pass
                 _w_close(vh)
 
+# ------------------------------------------------------------------ source card -> image (card-to-card mode)
+HEAD_BYTES = 1 << 20                 # first 1 MiB: MBR / GPT header + partition entries
+
+def partition_end(head, disk_size, sector=512):
+    """Bytes from the start of the card to the end of its last partition (+1 MiB margin,
+    capped at the card size). None if there is no partition table we can trust."""
+    if len(head) < 1024 or head[510:512] != b"\x55\xaa":
+        return None
+    ends, gpt = [], False
+    for i in range(4):
+        e = head[446 + 16 * i: 462 + 16 * i]
+        start, count = struct.unpack_from("<II", e, 8)
+        if e[4] == 0xEE:
+            gpt = True
+        elif e[4] and count:
+            ends.append((start + count) * sector)      # extended partition covers its logicals
+    if gpt:
+        hdr = head[sector: sector + 92]
+        if hdr[:8] != b"EFI PART":
+            return None
+        ent_lba, n, esz = struct.unpack_from("<QII", hdr, 72)
+        if not (128 <= esz <= 1024) or n > 1024:
+            return None
+        ends = []
+        for k in range(n):
+            o = ent_lba * sector + k * esz
+            if o + esz > len(head):
+                return None                             # entries beyond what we read
+            ent = head[o: o + esz]
+            if ent[:16] == bytes(16):
+                continue                                # unused entry
+            ends.append((struct.unpack_from("<Q", ent, 40)[0] + 1) * sector)
+    if not ends:
+        return None
+    return min(max(ends) + (1 << 20), disk_size)
+
+class ReadJob(QThread):
+    """Reads the source card once into an image file, hashing it on the way."""
+    progress = Signal(int, str)               # percent, speed text
+    done = Signal(bool, str, str, str, str)   # ok, message, sha256, size (text), time taken
+
+    def __init__(self, card, out_path, whole):
+        super().__init__()
+        self.card, self.key, self.dev = card, card["key"], card["path"]
+        self.out_path, self.whole = out_path, whole
+        self.cancel_ev = threading.Event()
+        self.beat = time.monotonic()
+        self._thread_handle = None
+
+    def cancel(self):
+        self.cancel_ev.set()
+        if IS_WIN and self._thread_handle:
+            k32.CancelSynchronousIo(self._thread_handle)
+
+    def _check(self):
+        self.beat = time.monotonic()
+        if self.cancel_ev.is_set():
+            raise Cancelled()
+
+    def _preflight(self):
+        self._check()
+        cur = card_by_path(self.dev)
+        if cur is None or cur["key"] != self.key:
+            raise UserError("Source card removed or changed")
+        out_dir = os.path.dirname(os.path.abspath(self.out_path))
+        if image_location(out_dir) in set(cur["holds"]):
+            raise UserError("Can't save the image onto the source card itself")
+        if not IS_WIN:
+            for m in cur["mounts"]:
+                run(["umount", m], timeout=30)
+            self._check()
+            cur = card_by_path(self.dev)
+            if cur is None:
+                raise UserError("Source card removed")
+            if cur["mounts"]:
+                raise UserError("Source card in use - close file manager windows on it")
+        return cur
+
+    def _plan_size(self, head, cur):
+        size = cur["size"]
+        if not self.whole:
+            size = partition_end(head, cur["size"], 512) or cur["size"]
+        free = shutil.disk_usage(os.path.dirname(os.path.abspath(self.out_path))).free
+        if free < size + (256 << 20):
+            raise UserError(f"Not enough free space on the PC: need {size / 1e9:.1f} GB, "
+                            f"have {free / 1e9:.1f} GB. Tick 'Also save as .img' to pick another drive.")
+        LOG.info("read %s: %.2f GB (%s)", self.dev, size / 1e9, "whole card" if self.whole else "partitions")
+        return size
+
+    def run(self):
+        ok, msg, sha, size, took = False, "Error", "", 0, ""
+        LOG.info("read start %s -> %s", self.dev, self.out_path)
+        t0 = time.monotonic()
+        try:
+            if IS_WIN:
+                self._thread_handle = k32.OpenThread(0x0001, False, threading.get_native_id())
+            cur = self._preflight()
+            reader = self._read_windows if IS_WIN else self._read_linux
+            sha, size = reader(cur)
+            ok, msg = True, "Source read ✔"
+            took = fmt_dur(time.monotonic() - t0)
+        except Exception as e:
+            if self.cancel_ev.is_set() and not isinstance(e, UserError):
+                msg = "Stopped"
+            elif isinstance(e, UserError):
+                msg = str(e)
+            else:
+                msg = describe_error(e, self.dev)
+                if msg == "Card removed":
+                    msg = "Source card removed"
+                LOG.warning("read error %s: %s", self.dev, traceback.format_exc().strip())
+        finally:
+            if not ok:
+                try:
+                    os.remove(self.out_path)            # never leave a half image behind
+                except OSError:
+                    pass
+            if self._thread_handle:
+                h, self._thread_handle = self._thread_handle, None
+                _w_close(h)
+            LOG.info("read end %s: %s %s", self.dev, msg, took)
+            self.done.emit(ok, msg, sha, str(size), took)
+
+    def _stream(self, read_at, size):
+        """read_at(offset, n) -> bytes (exactly n). Writes the image and returns sha256."""
+        h, done, rate = hashlib.sha256(), 0, [time.monotonic(), 0]
+        with open(self.out_path, "wb") as out:
+            while done < size:
+                self._check()
+                n = min(CHUNK, size - done)
+                data = read_at(done, n)
+                if len(data) < n:
+                    raise OSError(errno.EIO, "source card returned less data than expected")
+                out.write(data)
+                h.update(data)
+                done += n
+                now = time.monotonic()
+                if now - rate[0] >= 0.5:
+                    mbps = (done - rate[1]) / (now - rate[0]) / 1e6
+                    rate[0], rate[1] = now, done
+                    self.progress.emit(int(done * 100 / size), f"{mbps:.1f} MB/s")
+            out.flush()
+            os.fsync(out.fileno())
+        self.progress.emit(100, "")
+        return h.hexdigest()
+
+    def _read_linux(self, cur):
+        fd = os.open(self.dev, os.O_RDONLY | os.O_EXCL | os.O_CLOEXEC)
+        try:
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+            head = os.pread(fd, HEAD_BYTES, 0)
+            size = self._plan_size(head, cur)
+
+            def read_at(off, n):
+                parts, got = [], 0
+                while got < n:
+                    b = os.pread(fd, n - got, off + got)
+                    if not b:
+                        break
+                    parts.append(b); got += len(b)
+                return b"".join(parts)
+            return self._stream(read_at, size), size
+        finally:
+            os.close(fd)
+
+    def _read_windows(self, cur):
+        sector = int(cur.get("sector") or 512)
+        locks, h, buf = [], None, None
+        try:
+            # lock (not dismount) every drive letter: nothing can write while we read
+            for letter in cur.get("mounts") or []:
+                vh = _w_open(rf"\\.\{letter}", GENERIC_READ | GENERIC_WRITE)
+                locks.append(vh)
+                for attempt in range(20):
+                    try:
+                        _ioctl(vh, FSCTL_LOCK_VOLUME)
+                        break
+                    except OSError:
+                        if attempt == 19:
+                            raise UserError(f"Source drive {letter} is in use - close Explorer "
+                                            f"windows and files on it, then retry")
+                        self._check()
+                        time.sleep(0.25)
+            h = _w_open(self.dev, GENERIC_READ, FILE_FLAG_NO_BUFFERING)
+            buf = k32.VirtualAlloc(None, CHUNK, 0x3000, 0x04)
+            if not buf:
+                raise MemoryError("cannot allocate I/O buffer")
+
+            def read_at(off, n):
+                n_al = -(-n // sector) * sector
+                if not k32.SetFilePointerEx(h, off, None, 0):
+                    raise WinErr(_lasterr(), "seek")
+                got = ctypes.c_ulong(0)
+                if not k32.ReadFile(h, buf, n_al, ctypes.byref(got), None):
+                    raise WinErr(_lasterr(), "read")
+                return ctypes.string_at(buf, min(n, got.value))
+
+            head = read_at(0, min(HEAD_BYTES, cur["size"]))
+            size = self._plan_size(head, cur)
+            return self._stream(read_at, size), size
+        finally:
+            if buf:
+                k32.VirtualFree(buf, 0, 0x8000)
+            _w_close(h)
+            for vh in locks:
+                try:
+                    _ioctl(vh, FSCTL_UNLOCK_VOLUME)
+                except OSError:
+                    pass
+                _w_close(vh)
+
 # ------------------------------------------------------------------ QEMU test boot
 class BootJob(QThread):
     progress = Signal(str, str)               # key, text
@@ -1099,6 +1318,21 @@ QCheckBox::indicator { width: 18px; height: 18px; border-radius: 5px;
                        border: 1px solid #4a5166; background: #1f232d; }
 QCheckBox::indicator:checked { background: #3b82f6; border: 1px solid #3b82f6; }
 QCheckBox::indicator:disabled { background: #2a2e3a; border: 1px solid #2a2e3a; }
+QLabel#fieldLabel { color: #8a90a2; font-weight: 600; }
+QRadioButton#seg { background: #1f232d; border: 1px solid #343a4c; padding: 7px 16px;
+                   color: #c9cdd8; }
+QRadioButton#seg:checked { background: #3b82f6; border: 1px solid #3b82f6; color: #ffffff;
+                           font-weight: 600; }
+QRadioButton#seg:disabled { color: #666c7c; }
+QRadioButton#seg::indicator { width: 0; height: 0; }
+QRadioButton#segL { background: #1f232d; border: 1px solid #343a4c; padding: 7px 16px;
+                    color: #c9cdd8; border-top-left-radius: 8px; border-bottom-left-radius: 8px; }
+QRadioButton#segR { background: #1f232d; border: 1px solid #343a4c; padding: 7px 16px;
+                    color: #c9cdd8; border-top-right-radius: 8px; border-bottom-right-radius: 8px; }
+QRadioButton#segL:checked, QRadioButton#segR:checked { background: #3b82f6; border: 1px solid #3b82f6;
+                    color: #ffffff; font-weight: 600; }
+QRadioButton#segL::indicator, QRadioButton#segR::indicator { width: 0; height: 0; }
+QRadioButton#segL:disabled, QRadioButton#segR:disabled { color: #666c7c; }
 QScrollBar:vertical { background: transparent; width: 10px; }
 QScrollBar::handle:vertical { background: #343a4c; border-radius: 5px; min-height: 30px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
@@ -1139,6 +1373,8 @@ def status_color(text):
         return GREEN
     if text in ("Ready", "Stopped", "Cancelled"):
         return GREY
+    if text.startswith("Source"):
+        return "#60a5fa" if "✔" not in text and "removed" not in text else (GREEN if "✔" in text else RED)
     if any(w in text for w in RED_WORDS):
         return RED
     return YELLOW
@@ -1153,6 +1389,7 @@ class CardRow:
         self.job = None
         self.boot = None
         self.stalled = False
+        self.is_source = False     # card-to-card mode: this card is the source (never written)
 
 class MainWindow(QWidget):
     COLS = ["", "Device", "Model", "Size", "Bus" if IS_WIN else "USB", "Progress",
@@ -1171,12 +1408,16 @@ class MainWindow(QWidget):
         self.hash_job = None
         self.pending = []
         self.img_boot = None
+        self.read_job = None           # card-to-card: source being read
+        self.src_key = None
+        self._temp_image = None        # temp image of the source card (deleted afterwards)
+        self._saved_image = None       # kept image (user ticked "Also save as .img")
         self._closing = False
         self._force_close = False
         self._last_sig = None
 
         title = QLabel("SD Card Multi-Copier"); title.setObjectName("title")
-        subtitle = QLabel("Flash one image to many SD cards at once, verify, and test-boot in QEMU")
+        subtitle = QLabel("Flash an image or clone an SD card to many SD cards at once, with verification")
         subtitle.setObjectName("subtitle")
         head = QVBoxLayout(); head.setSpacing(2)
         head.addWidget(title); head.addWidget(subtitle)
@@ -1198,9 +1439,35 @@ class MainWindow(QWidget):
         self.btn_start.clicked.connect(self.start)
         self.btn_clean.setToolTip("Remove rows of cards that were unplugged")
 
+        # source row: "Copy from: [Image file | SD card]"
+        lbl_from = QLabel("Copy from:"); lbl_from.setObjectName("fieldLabel")
+        self.rb_image = QRadioButton("🖼  Image file"); self.rb_image.setObjectName("segL")
+        self.rb_card = QRadioButton("💾  SD card"); self.rb_card.setObjectName("segR")
+        self.rb_image.setChecked(True)
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.addButton(self.rb_image); self.mode_group.addButton(self.rb_card)
+        for rb in (self.rb_image, self.rb_card):
+            rb.setCursor(Qt.PointingHandCursor)
+            rb.toggled.connect(self.on_mode_changed)
+        seg = QHBoxLayout(); seg.setSpacing(0)
+        seg.addWidget(self.rb_image); seg.addWidget(self.rb_card)
+
+        self.cmb_src = QComboBox(); self.cmb_src.setMinimumWidth(320)
+        self.cmb_src.setToolTip("The card to copy FROM. It is only read, never written.")
+        self.cmb_src.currentIndexChanged.connect(self.on_source_changed)
+        self.chk_smart = QCheckBox("Copy only partitions (faster)"); self.chk_smart.setChecked(True)
+        self.chk_smart.setToolTip("Copies from the start of the card to the end of the last partition.\n"
+                                  "Untick to copy every byte of the card.")
+        self.chk_keep = QCheckBox("Also save as .img")
+        self.chk_keep.setToolTip("Keep the source card's image on this PC as a backup.")
+
+        src = QHBoxLayout(); src.setSpacing(10)
+        src.addWidget(lbl_from); src.addLayout(seg); src.addSpacing(6)
+        src.addWidget(self.btn_img); src.addWidget(self.img_label, 1)
+        src.addWidget(self.cmb_src, 1); src.addWidget(self.chk_smart); src.addWidget(self.chk_keep)
+
         bar = QHBoxLayout(); bar.setSpacing(10)
-        bar.addWidget(self.btn_img); bar.addWidget(self.img_label, 1)
-        bar.addWidget(self.chk_window); bar.addWidget(self.btn_test_img)
+        bar.addWidget(self.chk_window); bar.addWidget(self.btn_test_img); bar.addStretch(1)
         bar.addWidget(self.btn_clean); bar.addWidget(self.btn_stop); bar.addWidget(self.btn_start)
 
         self.table = QTableWidget(0, len(self.COLS))
@@ -1222,7 +1489,7 @@ class MainWindow(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 16); layout.setSpacing(14)
-        layout.addLayout(head); layout.addLayout(bar)
+        layout.addLayout(head); layout.addLayout(src); layout.addLayout(bar)
         layout.addWidget(self.table, 1); layout.addWidget(self.summary)
 
         self.scanner = Scanner()
@@ -1236,7 +1503,7 @@ class MainWindow(QWidget):
         self.gc_timer = QTimer(self)
         self.gc_timer.timeout.connect(self._collect_garbage)
         self.gc_timer.start(3000)
-        self.update_controls()
+        self.on_mode_changed()
 
     # ---------------- helpers
     def _track(self, t):
@@ -1282,7 +1549,11 @@ class MainWindow(QWidget):
         self.set_cell(row, self.C_STATUS, text, status_color(text))
 
     def copying(self):
-        return self.hash_job is not None or any(r.copying for r in self.rows.values())
+        return (self.hash_job is not None or self.read_job is not None
+                or any(r.copying for r in self.rows.values()))
+
+    def card_mode(self):
+        return self.rb_card.isChecked()
 
     def booting(self):
         return self.img_boot is not None or any(r.booting for r in self.rows.values())
@@ -1292,13 +1563,15 @@ class MainWindow(QWidget):
         self.btn_start.setEnabled(not busy and not self._closing)
         self.btn_stop.setEnabled(busy)
         self.btn_img.setEnabled(not busy and self.img_boot is None)
+        for w in (self.rb_image, self.rb_card, self.cmb_src, self.chk_smart, self.chk_keep):
+            w.setEnabled(not busy and self.img_boot is None)
         self.btn_test_img.setEnabled(self.image is not None and
                                      (self.img_boot is not None or not self.booting()))
         if IS_WIN:                                # QEMU boot test: Linux only for now
             self.btn_test_img.setEnabled(False)
             self.btn_test_img.setToolTip("Boot test is available on Linux only (for now)")
         for r in self.rows.values():
-            r.cb.setEnabled(r.present and not r.copying)
+            r.cb.setEnabled(r.present and not r.copying and not r.is_source)
             if IS_WIN:
                 r.btn.setEnabled(False)
                 r.btn.setToolTip("Boot test is available on Linux only (for now)")
@@ -1382,6 +1655,7 @@ class MainWindow(QWidget):
         for key, card in new.items():
             if key not in self.rows:
                 self.add_row(card)
+        self.refresh_sources()
         if not self.copying():
             self.idle_summary()
         self.update_controls()
@@ -1396,6 +1670,7 @@ class MainWindow(QWidget):
                 self.set_cell(row, self.C_TIME, "", GREY)
                 self.set_status(row, "Write-protected (check lock switch)" if row.card["ro"] else "Ready")
                 row.btn.setText("🧪 Test Boot"); row.btn.setStyleSheet("")
+        self.mark_source()
         self.idle_summary()
         self.update_controls()
 
@@ -1409,6 +1684,54 @@ class MainWindow(QWidget):
                     row.stalled = True
                     LOG.warning("card not responding %s", row.card["path"])
                     self.set_status(row, "Not responding - card/reader stuck, remove it")
+
+    # ---------------- copy-from mode (image file / SD card)
+    def on_mode_changed(self, *_):
+        card = self.card_mode()
+        self.btn_img.setVisible(not card)
+        self.img_label.setVisible(not card)
+        self.btn_test_img.setVisible(not card)
+        self.chk_window.setVisible(not card and not IS_WIN)
+        for w in (self.cmb_src, self.chk_smart, self.chk_keep):
+            w.setVisible(card)
+        self.refresh_sources()
+        self.update_controls()
+
+    def refresh_sources(self):
+        """Fill the source dropdown with present cards, keeping the current choice."""
+        keep = self.cmb_src.currentData()
+        present = [r for r in self.rows.values() if r.present]
+        self.cmb_src.blockSignals(True)
+        self.cmb_src.clear()
+        if not present:
+            self.cmb_src.addItem("Insert the source SD card…", None)
+        for r in present:
+            self.cmb_src.addItem(f"{display_name(r.card)}   ·   {r.card['model'] or 'SD card'}"
+                                 f"   ·   {r.card['size'] / 1e9:.1f} GB", r.key)
+        idx = self.cmb_src.findData(keep) if keep else -1
+        self.cmb_src.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_src.blockSignals(False)
+        self.on_source_changed()
+
+    def on_source_changed(self, *_):
+        if self.copying():
+            return                      # the source is fixed while a copy is running
+        self.src_key = self.cmb_src.currentData() if self.card_mode() else None
+        self.mark_source()
+        self.update_controls()
+
+    def mark_source(self):
+        for r in self.rows.values():
+            was, now = r.is_source, (r.key == self.src_key and r.present)
+            r.is_source = now
+            if r.copying or r.booting:
+                continue
+            if now and not was:
+                r.cb.setChecked(False)
+                self.set_status(r, "Source 🔒 (read only)")
+            elif was and not now:
+                r.cb.setChecked(not r.card["ro"])
+                self.set_status(r, "Write-protected (check lock switch)" if r.card["ro"] else "Ready")
 
     # ---------------- image
     def choose_image(self):
@@ -1459,6 +1782,8 @@ class MainWindow(QWidget):
     def start(self):
         if self.copying():
             return
+        if self.card_mode():
+            return self.start_card_copy()
         if not self.image:
             QMessageBox.warning(self, "No image", "Choose an image file first."); return
         err = self.check_image(self.image)
@@ -1496,6 +1821,7 @@ class MainWindow(QWidget):
             self.set_cell(r, self.C_TIME, "", GREY)
             self.set_status(r, "Waiting for image check…")
             self.pending.append(r.key)
+        self._batch_t0 = time.monotonic()
         ck = (self.image, st.st_size, st.st_mtime_ns)
         if ck in self.hash_cache:
             self.launch(self.image, (st.st_size, st.st_mtime_ns, self.hash_cache[ck]))
@@ -1529,7 +1855,6 @@ class MainWindow(QWidget):
         self.launch(image, (size, mtime, sha))
 
     def launch(self, image, info):
-        self._batch_t0 = time.monotonic()
         started = 0
         for k in self.pending:
             row = self.rows.get(k)
@@ -1551,7 +1876,150 @@ class MainWindow(QWidget):
         self.summary.setText(f"Copying to {started} card(s)…" if started else "Nothing to copy")
         self.update_controls()
 
+    # ---------------- card -> card(s)
+    def start_card_copy(self):
+        src = self.rows.get(self.src_key) if self.src_key else None
+        if src is None or not src.present:
+            QMessageBox.warning(self, "No source card", "Insert the source SD card and select it "
+                                "in 'Copy from'."); return
+        rows = [r for r in self.rows.values() if r.present and r.cb.isChecked() and not r.is_source
+                and not r.copying and not r.booting]
+        if not rows:
+            QMessageBox.warning(self, "No target cards", "Tick at least one card to copy TO "
+                                "(the source card can't be a target)."); return
+        ok_rows = []
+        for r in rows:
+            if r.card["ro"]:
+                self.set_status(r, "Write-protected (check lock switch)")
+            else:
+                ok_rows.append(r)
+        if not ok_rows:
+            QMessageBox.warning(self, "No usable cards", "None of the ticked cards can be written."); return
+
+        # where the source image goes
+        if self.chk_keep.isChecked():
+            user = os.environ.get("SUDO_USER")
+            home = os.path.expanduser(f"~{user}") if user else os.path.expanduser("~")
+            name = time.strftime("sdcard-backup-%Y%m%d-%H%M.img")
+            dlg = QFileDialog(self, "Save source card image as", os.path.join(home, name),
+                              "Images (*.img)")
+            dlg.setOption(QFileDialog.DontUseNativeDialog)
+            dlg.setAcceptMode(QFileDialog.AcceptSave)
+            dlg.setDefaultSuffix("img")
+            dlg.resize(900, 540)
+            if not dlg.exec() or not dlg.selectedFiles():
+                return
+            out, temp = dlg.selectedFiles()[0], False
+        else:
+            out = os.path.join(tempfile.gettempdir(),
+                               f"sdcopier-source-{os.getpid()}-{int(time.time())}.img")
+            temp = True
+
+        smart = self.chk_smart.isChecked()
+        names = "\n".join(f"{display_name(r.card)}  ({r.card['model']}, {r.card['size'] / 1e9:.1f} GB)"
+                          for r in ok_rows)
+        if QMessageBox.question(self, "Confirm card copy",
+                f"COPY FROM (only read, not changed):\n{display_name(src.card)}  "
+                f"({src.card['model']}, {src.card['size'] / 1e9:.1f} GB)\n"
+                f"{'Partitions only' if smart else 'Every byte of the card'}\n\n"
+                f"ALL DATA on these cards will be erased:\n\n{names}\n\nContinue?") != QMessageBox.Yes:
+            return
+        if self.copying() or not src.present:
+            return
+
+        self._batch_t0 = time.monotonic()
+        self._temp_image = out if temp else None
+        self._saved_image = None if temp else out
+        if temp:
+            add_cleanup("temp-image", lambda p=out: os.path.exists(p) and os.remove(p))
+        self.pending = []
+        for r in ok_rows:
+            r.copying, r.used, r.stalled = True, True, False
+            r.bar.setValue(0)
+            self.set_cell(r, 6, "-", GREY); self.set_cell(r, 7, "-", GREY)
+            self.set_cell(r, self.C_TIME, "", GREY)
+            self.set_status(r, "Waiting for source…")
+            self.pending.append(r.key)
+        src.copying, src.used, src.stalled = True, True, False
+        src.bar.setValue(0)
+        self.set_cell(src, self.C_TIME, "", GREY)
+        self.set_status(src, "Source: reading…")
+        job = ReadJob(src.card, out, whole=not smart)
+        job.progress.connect(self.on_read_progress)
+        job.done.connect(self.on_read_done)
+        self._track(job)
+        self.read_job, src.job = job, job
+        job.start()
+        self.summary.setText(f"Reading source card {display_name(src.card)}…")
+        self.update_controls()
+
+    def on_read_progress(self, pct, speed):
+        src = self.rows.get(self.src_key)
+        if src is None or not src.copying:
+            return
+        src.stalled = False
+        src.bar.setValue(pct)
+        self.set_status(src, f"Source: {pct}%" + (f"  ·  {speed}" if speed else ""))
+        self.summary.setText(f"Reading source card… {pct}%")
+
+    def on_read_done(self, ok, msg, sha, size_text, took):
+        self.read_job = None
+        src = self.rows.get(self.src_key)
+        if src is not None:
+            src.copying, src.job, src.stalled = False, None, False
+            if not ok and not src.present:
+                msg = "Source card removed"
+            self.set_status(src, msg if not ok else "Source ✔")
+            self.set_cell(src, self.C_TIME, f"Read {took}" if ok else "", GREEN if ok else WHITE)
+        if not ok:
+            for k in self.pending:
+                r = self.rows.get(k)
+                if r:
+                    r.copying = False
+                    self.set_status(r, "Not started - source not read")
+            self.pending = []
+            self._cleanup_temp_image()
+            self.summary.setText(f"Source card: {msg}")
+            self.update_controls()
+            return
+        size = int(size_text)
+        image = self._temp_image or self._saved_image
+        for k in list(self.pending):
+            r = self.rows.get(k)
+            if r and r.card["size"] < size:
+                r.copying = False
+                self.set_status(r, f"Card too small (needs {size / 1e9:.2f} GB)")
+                self.pending.remove(k)
+        st = os.stat(image)
+        self.launch(image, (st.st_size, st.st_mtime_ns, sha))
+        if not any(self.rows[k].copying for k in self.pending if k in self.rows):
+            self._finish_batch()
+
+    def _cleanup_temp_image(self):
+        if self._temp_image:
+            try:
+                os.remove(self._temp_image)
+            except OSError:
+                pass
+            self._temp_image = None
+            remove_cleanup("temp-image")
+
+    def _finish_batch(self):
+        done = [self.rows[k] for k in self.pending if k in self.rows]
+        passed = sum(self.table.item(self.row_index(r), self.C_STATUS).text().startswith("Done")
+                     for r in done if self.row_index(r) >= 0)
+        total = fmt_dur(time.monotonic() - getattr(self, "_batch_t0", time.monotonic()))
+        extra = f"   ·   image saved: {self._saved_image}" if self._saved_image else ""
+        self.summary.setText(f"Finished in {total}  -  {passed} passed, {len(done) - passed} failed"
+                             f"{extra}   ·   log: {LOG_PATH}")
+        self.pending = []
+        self._cleanup_temp_image()
+        self._saved_image = None
+        self.update_controls()
+
     def stop_all(self):
+        if self.read_job:
+            self.read_job.cancel()
         if self.hash_job:
             self.hash_job.cancel()
         for r in self.rows.values():
@@ -1581,13 +2049,7 @@ class MainWindow(QWidget):
         if ok:
             row.bar.setValue(100)
         if not self.copying():
-            done = [self.rows[k] for k in self.pending if k in self.rows]
-            passed = sum(self.table.item(self.row_index(r), self.C_STATUS).text().startswith("Done")
-                         for r in done if self.row_index(r) >= 0)
-            total = fmt_dur(time.monotonic() - getattr(self, "_batch_t0", time.monotonic()))
-            self.summary.setText(f"Finished in {total}  -  {passed} passed, {len(done) - passed} failed"
-                                 f"   ·   log: {LOG_PATH}")
-            self.pending = []
+            self._finish_batch()
         self.update_controls()
 
     # ---------------- test boot (one at a time, so the PC stays responsive)
